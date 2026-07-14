@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Fractronome</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#111111">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Fractronome">
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: system-ui, sans-serif;
+    background: #111; color: #eee;
+    display: flex; flex-direction: column;
+    padding: 16px; gap: 16px;
+    max-width: 480px; margin: 0 auto;
+    -webkit-user-select: none; user-select: none;
+    touch-action: manipulation;
+  }
+  h1 { font-size: 1.1rem; font-weight: 600; margin: 0; text-align: center; opacity: .6; }
+
+  /* Pattern display */
+  #pattern {
+    font-size: 2rem; font-variant-numeric: tabular-nums;
+    text-align: center; letter-spacing: .05em;
+    padding: 20px 8px; background: #1c1c1c; border-radius: 12px;
+    min-height: 3.4rem; word-spacing: .3em;
+  }
+
+  /* Transport buttons */
+  .transport { display: flex; gap: 12px; }
+  .transport button {
+    flex: 1; font-size: 1.4rem; padding: 22px 0;
+    border: none; border-radius: 12px; color: #fff;
+    font-family: inherit; cursor: pointer;
+  }
+  #playBtn { background: #2e7d32; }
+  #playBtn.playing { background: #b71c1c; }
+  #nextBtn { background: #37474f; }
+  .transport button:active { filter: brightness(1.3); }
+
+  /* Sliders */
+  .control { display: flex; flex-direction: column; gap: 6px; }
+  .control .row { display: flex; justify-content: space-between; font-size: .95rem; }
+  .control .val { font-variant-numeric: tabular-nums; opacity: .8; }
+  input[type=range] { width: 100%; height: 36px; }
+</style>
+</head>
+<body>
+  <h1>Fractronome</h1>
+
+  <div id="pattern">—</div>
+
+  <div class="transport">
+    <button id="playBtn">Play</button>
+    <button id="nextBtn">Next</button>
+  </div>
+
+  <div class="control">
+    <div class="row"><span>Tempo</span><span class="val"><span id="bpmVal">100</span> bpm</span></div>
+    <input type="range" id="bpm" min="40" max="240" step="1" value="100">
+  </div>
+
+  <div class="control">
+    <div class="row"><span>Swing</span><span class="val"><span id="swingVal">50</span>%</span></div>
+    <input type="range" id="swing" min="0" max="100" step="1" value="50">
+  </div>
+
+  <div class="control">
+    <div class="row"><span>Balance</span><span class="val">kick&nbsp;&nbsp;|&nbsp;&nbsp;snare</span></div>
+    <input type="range" id="balance" min="0" max="100" step="1" value="50">
+  </div>
+
+  <div class="control">
+    <div class="row"><span>Pattern length</span><span class="val"><span id="barsVal">4</span> bars</span></div>
+    <input type="range" id="bars" min="2" max="8" step="1" value="4">
+  </div>
+
+<script>
+(() => {
+  "use strict";
+
+  // ---- Configuration ----------------------------------------------------
+  const METERS = ["2", "2*", "3", "3*", "4"];          // available meters
+  // Per-meter sound of each eighth: 'kick' | 'snare' | null (silent).
+  // Only Long (on-beat, even-index) eighths ever sound; Shorts are silent.
+  const SOUNDS = {
+    "2":  ["kick", null, "snare", null],
+    "2*": ["kick", null, null, "snare", null],
+    "3":  ["kick", null, null, null, "snare", null],
+    "3*": ["kick", null, "snare", null, null, "snare", null],
+    "4":  ["kick", null, "snare", null, null,    null, "snare", null],
+  };
+  const LOOKAHEAD = 0.10;   // seconds scheduled ahead of the audio clock
+  const TICK = 25;          // scheduler wakeup interval (ms)
+
+  // ---- State ------------------------------------------------------------
+  let pattern = [];         // e.g. ["4","2*","3","3"]
+  let events  = [];         // flat list of {type:'L'|'S'} across the whole pattern
+  let idx = 0;              // index into events of the next note to schedule
+  let nextNoteTime = 0;     // audio-clock time of that next note
+  let playing = false;
+  let timer = null;
+  let cycleColor = 0;       // toggles 0/1 on each pattern start (red/blue)
+
+  // Live parameters (read at schedule time so changes apply immediately)
+  const params = { bpm: 100, swing: 0.5, bars: 4, balance: 0.5 };
+
+  // ---- Audio ------------------------------------------------------------
+  let ctx = null, master = null, noise = null, kickBus = null, snareBus = null;
+
+  function initAudio() {
+    if (ctx) return;
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    master = ctx.createGain();
+    master.gain.value = 0.9;
+    master.connect(ctx.destination);
+    // Separate buses so the balance slider can crossfade kick vs. snare.
+    kickBus = ctx.createGain();  kickBus.connect(master);
+    snareBus = ctx.createGain(); snareBus.connect(master);
+    applyBalance();
+    // 0.2 s of white noise, reused for every rim hit
+    const len = Math.floor(ctx.sampleRate * 0.2);
+    noise = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = noise.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+  }
+
+  // Kick: sine pitch-drop with a bit of snap (not boomy)
+  function kick(t) {
+    const osc = ctx.createOscillator(), g = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(150, t);
+    osc.frequency.exponentialRampToValueAtTime(100, t + 0.08);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.7, t + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.17);
+    osc.connect(g).connect(kickBus);
+    osc.start(t); osc.stop(t + 0.20);
+  }
+
+  // Rim / snare: short band-passed noise burst
+  function rim(t) {
+    const src = ctx.createBufferSource(), bp = ctx.createBiquadFilter(), g = ctx.createGain();
+    src.buffer = noise;
+    bp.type = "bandpass"; bp.frequency.value = 1400; bp.Q.value = 1.0;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.55, t + 0.002);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.06);
+    src.connect(bp).connect(g).connect(snareBus);
+    src.start(t); src.stop(t + 0.08);
+  }
+
+  // Equal-power crossfade: 0 = kick only, 0.5 = both, 1 = snare only.
+  function applyBalance() {
+    if (!kickBus) return;
+    kickBus.gain.value  = Math.cos(params.balance * Math.PI / 2);
+    snareBus.gain.value = Math.sin(params.balance * Math.PI / 2);
+  }
+
+  // ---- Pattern generation ----------------------------------------------
+  // True if the pattern is a shorter block repeated (period < length),
+  // e.g. "4 2 4 2" (period 2) or "2 2" (period 1).
+  function isReducible(p) {
+    const n = p.length;
+    for (let d = 1; d < n; d++) {
+      if (n % d !== 0) continue;
+      let repeats = true;
+      for (let i = d; i < n && repeats; i++) if (p[i] !== p[i - d]) repeats = false;
+      if (repeats) return true;
+    }
+    return false;
+  }
+
+  function randomPattern(n) {
+    let p;
+    do {
+      p = [];
+      for (let i = 0; i < n; i++) p.push(METERS[(Math.random() * METERS.length) | 0]);
+    } while (isReducible(p));
+    return p;
+  }
+
+  function buildEvents(p) {
+    const ev = [];
+    for (const token of p) {
+      const snd = SOUNDS[token];
+      for (let i = 0; i < snd.length; i++)
+        ev.push({ type: i % 2 === 0 ? "L" : "S", sound: snd[i] });
+    }
+    return ev;
+  }
+
+  function eighthDuration(type) {
+    const beat = 60 / params.bpm;          // quarter-note = a Long+Short pair
+    const longFrac = 0.5 + params.swing / 6;
+    return beat * (type === "L" ? longFrac : 0.5 - params.swing / 6);
+  }
+
+  function newPattern() {
+    pattern = randomPattern(params.bars);
+    events = buildEvents(pattern);
+    idx = 0;
+    document.getElementById("pattern").textContent = pattern.join("  ");
+  }
+
+  // Flip the Pause button red<->blue exactly when the given audio time arrives.
+  function flipCycleColor(atTime) {
+    const mine = cycleColor;          // this cycle's color; 0 = red, 1 = blue
+    cycleColor ^= 1;                  // advance for the next cycle
+    const delay = Math.max(0, (atTime - ctx.currentTime) * 1000);
+    setTimeout(() => {
+      if (!playing) return;
+      document.getElementById("playBtn").style.background = mine ? "#1565c0" : "#b71c1c";
+    }, delay);
+  }
+
+  // ---- Scheduler --------------------------------------------------------
+  function scheduler() {
+    while (nextNoteTime < ctx.currentTime + LOOKAHEAD) {
+      if (idx === 0) flipCycleColor(nextNoteTime);   // start of a pattern cycle
+      const ev = events[idx];
+      if (ev.sound === "kick") kick(nextNoteTime);
+      else if (ev.sound === "snare") rim(nextNoteTime);
+      nextNoteTime += eighthDuration(ev.type);
+      idx = (idx + 1) % events.length;
+    }
+  }
+
+  function play() {
+    initAudio();
+    if (ctx.state === "suspended") ctx.resume();
+    playing = true;
+    cycleColor = 0;                                          // first cycle = red
+    document.getElementById("playBtn").style.background = "#b71c1c";
+    idx = 0;
+    nextNoteTime = ctx.currentTime + 0.05;
+    scheduler();
+    timer = setInterval(scheduler, TICK);
+    updatePlayBtn();
+  }
+
+  function stop() {
+    playing = false;
+    clearInterval(timer);
+    timer = null;
+    cycleColor = 0;
+    document.getElementById("playBtn").style.background = "";  // back to green (CSS)
+    updatePlayBtn();
+  }
+
+  function updatePlayBtn() {
+    const b = document.getElementById("playBtn");
+    b.textContent = playing ? "Pause" : "Play";
+    b.classList.toggle("playing", playing);
+  }
+
+  // ---- Wiring -----------------------------------------------------------
+  document.getElementById("playBtn").onclick = () => playing ? stop() : play();
+  document.getElementById("nextBtn").onclick = () => {
+    newPattern();
+    if (playing) nextNoteTime = Math.max(nextNoteTime, ctx.currentTime + 0.02);
+  };
+
+  function bindSlider(id, valId, apply) {
+    const el = document.getElementById(id), out = document.getElementById(valId);
+    el.oninput = () => { apply(+el.value); out.textContent = el.value; };
+  }
+  bindSlider("bpm", "bpmVal", v => params.bpm = v);
+  bindSlider("swing", "swingVal", v => params.swing = v / 100);
+  document.getElementById("balance").oninput = e => {
+    params.balance = +e.target.value / 100;
+    applyBalance();
+  };
+  bindSlider("bars", "barsVal", v => {
+    params.bars = v;
+    newPattern();                       // length changed -> fresh pattern
+    if (playing) nextNoteTime = Math.max(nextNoteTime, ctx.currentTime + 0.02);
+  });
+
+  // ---- Init -------------------------------------------------------------
+  params.swing = 0.5;
+  newPattern();
+})();
+
+// Register the service worker so the app installs and works offline.
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+  });
+}
+</script>
+</body>
+</html>
