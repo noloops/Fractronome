@@ -1,6 +1,6 @@
-// Bump CACHE (e.g. v1 -> v2) whenever you change any cached file, so
+// Bump CACHE (e.g. v2 -> v3) whenever you change any cached file, so
 // returning users pick up the new version instead of the old cache.
-const CACHE = "fractronome-v1";
+const CACHE = "fractronome-v2";
 const ASSETS = [
   "./",
   "./index.html",
@@ -24,8 +24,17 @@ self.addEventListener("activate", (e) => {
   );
 });
 
-// Cache-first: the app is fully static, so this makes it work offline and load instantly.
+// Cache-first for static assets. Page navigations fall back to the cached
+// app shell so opening the app with no connection is reliable (esp. on iOS).
 self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET") return;
+  if (e.request.mode === "navigate") {
+    e.respondWith(
+      caches.match(e.request)
+        .then((r) => r || caches.match("./index.html"))
+        .then((r) => r || fetch(e.request))
+    );
+    return;
+  }
   e.respondWith(caches.match(e.request).then((r) => r || fetch(e.request)));
 });
