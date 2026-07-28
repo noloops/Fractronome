@@ -1,6 +1,6 @@
 // Bump CACHE (e.g. v2 -> v3) whenever you change any cached file, so
 // returning users pick up the new version instead of the old cache.
-const CACHE = "fractronome-v2";
+const CACHE = "fractronome-v3";
 const ASSETS = [
   "./",
   "./index.html",

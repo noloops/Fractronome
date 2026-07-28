@@ -118,8 +118,15 @@
     if (ctx) return;
     ctx = new (window.AudioContext || window.webkitAudioContext)();
     master = ctx.createGain();
-    master.gain.value = 0.9;
-    master.connect(ctx.destination);
+    master.gain.value = 1.4;                  // makeup gain, driven into the limiter below
+    // Brick-wall limiter: lets us push the level near full scale without ever clipping.
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -1.0;
+    limiter.knee.value = 0;
+    limiter.ratio.value = 12;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.10;
+    master.connect(limiter).connect(ctx.destination);
     // Separate buses so the balance slider can crossfade kick vs. snare.
     kickBus = ctx.createGain();  kickBus.connect(master);
     snareBus = ctx.createGain(); snareBus.connect(master);
@@ -156,11 +163,16 @@
     src.start(t); src.stop(t + 0.08);
   }
 
-  // Equal-power crossfade: 0 = kick only, 0.5 = both, 1 = snare only.
+  // Equal-power crossfade (0 = kick only, 0.5 = both, 1 = snare only), then
+  // normalized so the louder voice always sits at unity: the balance ratio is
+  // preserved, but the level no longer dips in the middle, keeping output maxed.
   function applyBalance() {
     if (!kickBus) return;
-    kickBus.gain.value  = Math.cos(params.balance * Math.PI / 2);
-    snareBus.gain.value = Math.sin(params.balance * Math.PI / 2);
+    const k = Math.cos(params.balance * Math.PI / 2);
+    const s = Math.sin(params.balance * Math.PI / 2);
+    const m = Math.max(k, s) || 1;
+    kickBus.gain.value  = k / m;
+    snareBus.gain.value = s / m;
   }
 
   // ---- Pattern generation ----------------------------------------------
